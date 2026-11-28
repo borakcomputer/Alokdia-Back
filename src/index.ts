@@ -7,7 +7,6 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { promisify } from "node:util";
-<<<<<<< HEAD
 import dns from "node:dns";
 import { MongoClient, Collection, Db } from "mongodb";
 
@@ -18,11 +17,6 @@ try {
 }
 
 const port = Number(process.env.PORT ?? process.env.DB_API_PORT ?? 8765);
-=======
-import { MongoClient, Collection, Db } from "mongodb";
-
-const port = Number(process.env.PORT ?? process.env.DB_API_PORT ?? 5000);
->>>>>>> d7c6d7448b490ea913cd6586335e71b02592bf6c
 const host = process.env.HOST ?? "0.0.0.0";
 const scrypt = promisify(scryptCallback);
 
@@ -31,10 +25,12 @@ let data: Collection;
 let users: Collection;
 let sessions: Collection;
 let passwordResets: Collection;
+let alumniRegistrations: Collection;
 let dbPromise: Promise<void> | null = null;
 
 const loginAttempts = new Map<string, number[]>();
 const passwordResetAttempts = new Map<string, number[]>();
+const alumniSubmitAttempts = new Map<string, number[]>();
 
 const collectionKeys = new Set([
   "notices",
@@ -323,7 +319,6 @@ async function handleRegistration({
 }
 
 async function ensureSuperAdmin(): Promise<void> {
-<<<<<<< HEAD
   const superAdminUsername = process.env.SUPER_ADMIN_USERNAME?.trim();
   const superAdminPassword = process.env.SUPER_ADMIN_PASSWORD;
 
@@ -332,21 +327,12 @@ async function ensureSuperAdmin(): Promise<void> {
     if (existing) return;
   }
 
-=======
-  const existing = await users.findOne({ role: "superadmin" });
-  if (existing) return;
-
-  const superAdminUsername = process.env.SUPER_ADMIN_USERNAME?.trim();
-  const superAdminPassword = process.env.SUPER_ADMIN_PASSWORD;
-
->>>>>>> d7c6d7448b490ea913cd6586335e71b02592bf6c
   if (!validUsername(superAdminUsername) || !validPassword(superAdminPassword)) {
     throw new Error(
       "Set SUPER_ADMIN_USERNAME (3-32 letters/numbers/._-) and SUPER_ADMIN_PASSWORD (8+ characters) in .env to create the first Super Admin.",
     );
   }
 
-<<<<<<< HEAD
   const existing = await users.findOne({ role: "superadmin" });
   const { salt, passwordHash } = await createPasswordHash(superAdminPassword);
 
@@ -366,10 +352,6 @@ async function ensureSuperAdmin(): Promise<void> {
     console.log("Super Admin account credentials updated from environment settings.");
     return;
   }
-
-=======
-  const { salt, passwordHash } = await createPasswordHash(superAdminPassword);
->>>>>>> d7c6d7448b490ea913cd6586335e71b02592bf6c
   await users.insertOne({
     _id: randomUUID() as any,
     username: superAdminUsername,
@@ -439,7 +421,6 @@ export async function initDb(): Promise<void> {
   if (dbPromise) return dbPromise;
 
   dbPromise = (async () => {
-<<<<<<< HEAD
     try {
       const mongoUri = process.env.MONGODB_URI;
       if (!mongoUri) {
@@ -460,42 +441,19 @@ export async function initDb(): Promise<void> {
       users = database.collection("admin_users");
       sessions = database.collection("admin_sessions");
       passwordResets = database.collection("admin_password_resets");
+      alumniRegistrations = database.collection("alumni_registrations");
 
       await users.createIndex({ usernameNormalized: 1 }, { unique: true });
       await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       await passwordResets.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+      await alumniRegistrations.createIndex({ batch: 1, section: 1 });
+      await alumniRegistrations.createIndex({ createdAt: -1 });
       await ensureSuperAdmin();
     } catch (err) {
       client = null;
       dbPromise = null;
       throw err;
     }
-=======
-    const mongoUri = process.env.MONGODB_URI;
-    if (!mongoUri) {
-      throw new Error("Set MONGODB_URI in .env to your MongoDB connection string.");
-    }
-
-    try {
-      client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 10000 });
-    } catch {
-      throw new Error(
-        "MONGODB_URI is not a valid MongoDB connection string. Check its scheme and percent-encode special characters in credentials.",
-      );
-    }
-
-    await client.connect();
-    const database: Db = client.db(process.env.MONGODB_DB || undefined);
-    data = database.collection("alokdia_data");
-    users = database.collection("admin_users");
-    sessions = database.collection("admin_sessions");
-    passwordResets = database.collection("admin_password_resets");
-
-    await users.createIndex({ usernameNormalized: 1 }, { unique: true });
-    await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
-    await passwordResets.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
-    await ensureSuperAdmin();
->>>>>>> d7c6d7448b490ea913cd6586335e71b02592bf6c
   })();
 
   return dbPromise;
@@ -823,6 +781,141 @@ export async function handleRequest(
       return;
     }
 
+    // ---------------------------------------------------------------- Alumni Registrations
+    if (url.pathname === "/api/alumni/register" && request.method === "POST") {
+      const ip = getClientIp(request);
+      if (!allowRateLimitedAttempt(alumniSubmitAttempts, `alumni:${ip}`, 10, 10 * 60_000)) {
+        send(
+          response,
+          429,
+          { error: "খুব বেশি অনুরোধ পাঠানো হয়েছে। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।" },
+          origin,
+        );
+        return;
+      }
+
+      const body = await readSessionBody(request);
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+      const whatsapp = typeof body.whatsapp === "string" ? body.whatsapp.trim() : "";
+      const email = typeof body.email === "string" ? body.email.trim() : "";
+      const batch = typeof body.batch === "string" ? body.batch.trim() : "";
+      const section = typeof body.section === "string" ? body.section.trim() : "";
+      const profession = typeof body.profession === "string" ? body.profession.trim() : "";
+      const address = typeof body.address === "string" ? body.address.trim() : "";
+      let photo = typeof body.photo === "string" ? body.photo.trim() : "";
+
+      if (!name || name.length < 2 || name.length > 100) {
+        send(response, 400, { error: "অনুগ্রহ করে আপনার সঠিক নাম প্রদান করুন।" }, origin);
+        return;
+      }
+      if (!phone || phone.length < 6 || phone.length > 25) {
+        send(response, 400, { error: "অনুগ্রহ করে আপনার সঠিক মোবাইল নম্বর প্রদান করুন।" }, origin);
+        return;
+      }
+      if (!batch || batch.length < 1 || batch.length > 30) {
+        send(response, 400, { error: "অনুগ্রহ করে আপনার পাসের সন বা ব্যাচ প্রদান করুন।" }, origin);
+        return;
+      }
+
+      // If photo is a base64 string, upload to ImgBB if key exists
+      if (
+        photo &&
+        photo.startsWith("data:image/") &&
+        process.env.IMGBB_API_KEY
+      ) {
+        try {
+          const form = new FormData();
+          form.set("image", photo.slice(photo.indexOf(",") + 1));
+          const uploadRes = await fetch(
+            `https://api.imgbb.com/1/upload?key=${encodeURIComponent(process.env.IMGBB_API_KEY)}`,
+            { method: "POST", body: form },
+          );
+          const uploadJson: any = await uploadRes.json();
+          if (uploadRes.ok && uploadJson?.success && typeof uploadJson?.data?.url === "string") {
+            photo = uploadJson.data.url;
+          }
+        } catch (imgError) {
+          console.warn("Could not upload alumni photo to ImgBB, keeping raw data:", imgError);
+        }
+      }
+
+      const doc = {
+        _id: randomUUID() as any,
+        name,
+        phone,
+        whatsapp: whatsapp || phone,
+        email,
+        batch,
+        section,
+        profession,
+        address,
+        photo,
+        createdAt: new Date(),
+      };
+
+      await alumniRegistrations.insertOne(doc);
+      send(
+        response,
+        201,
+        {
+          ok: true,
+          message: "আপনার তথ্য সফলভাবে সংরক্ষিত হয়েছে। আলোকদিয়া উচ্চ বিদ্যালয়ের প্রাক্তন পরিবারে স্বাগতম!",
+          id: doc._id,
+        },
+        origin,
+      );
+      return;
+    }
+
+    if (url.pathname === "/api/alumni/registrations" && request.method === "GET") {
+      const auth = await requireAdmin(request, response, origin);
+      if (!auth) return;
+
+      const batchFilter = url.searchParams.get("batch")?.trim();
+      const sectionFilter = url.searchParams.get("section")?.trim();
+      const filter: Record<string, any> = {};
+      if (batchFilter && batchFilter !== "all") {
+        filter.batch = batchFilter;
+      }
+      if (sectionFilter && sectionFilter !== "all") {
+        filter.section = sectionFilter;
+      }
+
+      const rawItems = await alumniRegistrations.find(filter).sort({ createdAt: -1 }).toArray();
+      const items = rawItems.map((item) => ({
+        id: item._id,
+        name: item.name,
+        phone: item.phone,
+        whatsapp: item.whatsapp || item.phone,
+        email: item.email || "",
+        batch: item.batch,
+        section: item.section || "",
+        profession: item.profession || "",
+        address: item.address || "",
+        photo: item.photo || "",
+        createdAt: item.createdAt,
+      }));
+
+      send(response, 200, { ok: true, items }, origin);
+      return;
+    }
+
+    if (
+      parts[0] === "api" &&
+      parts[1] === "alumni" &&
+      parts[2] === "registrations" &&
+      parts.length === 4 &&
+      request.method === "DELETE"
+    ) {
+      const auth = await requireAdmin(request, response, origin);
+      if (!auth) return;
+      const targetId = parts[3];
+      await alumniRegistrations.deleteOne({ _id: targetId as any });
+      send(response, 200, { ok: true, message: "নিবন্ধন তথ্য মুছে ফেলা হয়েছে।" }, origin);
+      return;
+    }
+
     if (url.pathname.startsWith("/api/admin/")) {
       const auth = await requireAdmin(request, response, origin);
       if (!auth) return;
@@ -996,7 +1089,6 @@ export default handleRequest;
 const server = createServer(handleRequest);
 
 async function start() {
-<<<<<<< HEAD
   server.listen(port, host, () => {
     console.log(`Backend API server is running on http://${host}:${port}`);
   });
@@ -1010,13 +1102,6 @@ async function start() {
     const safeMessage = mongoUri ? message.replaceAll(mongoUri, "[redacted MongoDB URI]") : message;
     console.error(`MongoDB connection warning: ${safeMessage}`);
   }
-=======
-  await initDb();
-  server.listen(port, host, () => {
-    console.log("MongoDB database API connected.");
-    console.log(`API is running on http://${host}:${port}`);
-  });
->>>>>>> d7c6d7448b490ea913cd6586335e71b02592bf6c
 }
 
 function close() {
@@ -1031,15 +1116,6 @@ process.on("SIGTERM", close);
 
 if (!process.env.VERCEL) {
   start().catch((error) => {
-<<<<<<< HEAD
     console.error("Server startup error:", error);
-=======
-    const mongoUri = process.env.MONGODB_URI;
-    const message = error instanceof Error ? error.message : "Unknown startup error";
-    const safeMessage = mongoUri ? message.replaceAll(mongoUri, "[redacted MongoDB URI]") : message;
-    console.error(`Could not start MongoDB database API: ${safeMessage}`);
-    client?.close();
-    process.exitCode = 1;
->>>>>>> d7c6d7448b490ea913cd6586335e71b02592bf6c
   });
 }
