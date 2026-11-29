@@ -45,6 +45,12 @@ const collectionKeys = new Set([
   "results",
 ]);
 
+const DEFAULT_MONGO_URI =
+  "mongodb+srv://alokdia:0nFyLBo6Ts86EZ5O@mahedi.wglrehg.mongodb.net/";
+const DEFAULT_MONGO_DB = "alokdia_school";
+const DEFAULT_ADMIN_USER = "alokdia";
+const DEFAULT_ADMIN_PASS = "alokdia1995";
+
 function isAllowedOrigin(origin?: string): boolean {
   if (!origin) return true;
 
@@ -55,19 +61,23 @@ function isAllowedOrigin(origin?: string): boolean {
     .filter(Boolean)
     .map((o) => o!.trim().toLowerCase());
 
-  if (configured.some((allowed) => allowed === origin.toLowerCase())) {
+  if (configured.includes("*") || configured.some((allowed) => allowed === origin.toLowerCase())) {
     return true;
   }
 
   try {
     const url = new URL(origin);
-    return (
-      (url.hostname === "localhost" || url.hostname === "127.0.0.1") &&
-      url.protocol === "http:"
-    );
+    if (
+      url.hostname.endsWith(".vercel.app") ||
+      url.hostname === "localhost" ||
+      url.hostname === "127.0.0.1"
+    ) {
+      return true;
+    }
   } catch {
     return false;
   }
+  return false;
 }
 
 function getClientIp(request: IncomingMessage): string {
@@ -115,7 +125,10 @@ function sendSessionCookie(
 }
 
 async function getSession(request: IncomingMessage) {
-  const token = getCookies(request).alokdia_session;
+  const authHeader = request.headers.authorization;
+  const bearerToken = typeof authHeader === "string" ? authHeader.replace(/^Bearer\s+/i, "").trim() : "";
+  const cookieToken = getCookies(request).alokdia_session;
+  const token = bearerToken || cookieToken;
   if (!token) return null;
   const session = await sessions.findOne({
     _id: hashToken(token) as any,
@@ -319,8 +332,8 @@ async function handleRegistration({
 }
 
 async function ensureSuperAdmin(): Promise<void> {
-  const superAdminUsername = process.env.SUPER_ADMIN_USERNAME?.trim();
-  const superAdminPassword = process.env.SUPER_ADMIN_PASSWORD;
+  const superAdminUsername = (process.env.SUPER_ADMIN_USERNAME || DEFAULT_ADMIN_USER).trim();
+  const superAdminPassword = process.env.SUPER_ADMIN_PASSWORD || DEFAULT_ADMIN_PASS;
 
   if (!superAdminUsername && !superAdminPassword) {
     const existing = await users.findOne({ role: "superadmin" });
@@ -422,11 +435,7 @@ export async function initDb(): Promise<void> {
 
   dbPromise = (async () => {
     try {
-      const mongoUri = process.env.MONGODB_URI;
-      if (!mongoUri) {
-        throw new Error("Set MONGODB_URI in .env to your MongoDB connection string.");
-      }
-
+      const mongoUri = process.env.MONGODB_URI || DEFAULT_MONGO_URI;
       try {
         client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 10000 });
       } catch {
@@ -436,7 +445,7 @@ export async function initDb(): Promise<void> {
       }
 
       await client.connect();
-      const database: Db = client.db(process.env.MONGODB_DB || undefined);
+      const database: Db = client.db(process.env.MONGODB_DB || DEFAULT_MONGO_DB);
       data = database.collection("alokdia_data");
       users = database.collection("admin_users");
       sessions = database.collection("admin_sessions");
