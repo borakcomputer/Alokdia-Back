@@ -452,11 +452,11 @@ export async function initDb(): Promise<void> {
       passwordResets = database.collection("admin_password_resets");
       alumniRegistrations = database.collection("alumni_registrations");
 
-      await users.createIndex({ usernameNormalized: 1 }, { unique: true });
-      await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
-      await passwordResets.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
-      await alumniRegistrations.createIndex({ batch: 1, section: 1 });
-      await alumniRegistrations.createIndex({ createdAt: -1 });
+      try { await users.createIndex({ usernameNormalized: 1 }, { unique: true }); } catch {}
+      try { await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch {}
+      try { await passwordResets.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch {}
+      try { await alumniRegistrations.createIndex({ batch: 1, section: 1 }); } catch {}
+      try { await alumniRegistrations.createIndex({ createdAt: -1 }); } catch {}
       await ensureSuperAdmin();
     } catch (err) {
       client = null;
