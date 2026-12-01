@@ -9,6 +9,12 @@ import {
 import { promisify } from "node:util";
 import dns from "node:dns";
 import { MongoClient, Collection, Db, ObjectId } from "mongodb";
+import {
+  ensureSmsIndexes,
+  handleSmsRequest,
+  publicExtendedUser,
+  type AuthUserRecord,
+} from "./sms.js";
 
 try {
   dns.setServers(["8.8.8.8", "1.1.1.1", "8.8.4.4"]);
@@ -21,6 +27,7 @@ const host = process.env.HOST ?? "0.0.0.0";
 const scrypt = promisify(scryptCallback);
 
 let client: MongoClient | null = null;
+let databaseRef: Db;
 let data: Collection;
 let users: Collection;
 let sessions: Collection;
@@ -43,13 +50,10 @@ const collectionKeys = new Set([
   "achievements",
   "quick",
   "results",
+  "videos",
+  "downloads",
+  "syllabus",
 ]);
-
-const DEFAULT_MONGO_URI =
-  "mongodb+srv://alokdia:0nFyLBo6Ts86EZ5O@mahedi.wglrehg.mongodb.net/";
-const DEFAULT_MONGO_DB = "alokdia_school";
-const DEFAULT_ADMIN_USER = "alokdia";
-const DEFAULT_ADMIN_PASS = "alokdia1995";
 
 function isAllowedOrigin(origin?: string): boolean {
   if (!origin) return true;
@@ -149,16 +153,15 @@ async function requireAdmin(
     send(response, 401, { error: "Please sign in to continue." }, origin);
     return null;
   }
+  if (!["superadmin", "admin"].includes(auth.user.role)) {
+    send(response, 403, { error: "Admin access is required." }, origin);
+    return null;
+  }
   return auth;
 }
 
 function publicUser(user: any) {
-  return {
-    id: user._id,
-    username: user.username,
-    role: user.role,
-    status: user.status,
-  };
+  return publicExtendedUser(user as AuthUserRecord);
 }
 
 async function createPasswordHash(password: string) {
@@ -332,8 +335,8 @@ async function handleRegistration({
 }
 
 async function ensureSuperAdmin(): Promise<void> {
-  const superAdminUsername = (process.env.SUPER_ADMIN_USERNAME || DEFAULT_ADMIN_USER).trim();
-  const superAdminPassword = process.env.SUPER_ADMIN_PASSWORD || DEFAULT_ADMIN_PASS;
+  const superAdminUsername = (process.env.SUPER_ADMIN_USERNAME || "").trim();
+  const superAdminPassword = process.env.SUPER_ADMIN_PASSWORD || "";
 
   if (!superAdminUsername && !superAdminPassword) {
     const existing = await users.findOne({ role: "superadmin" });
@@ -435,7 +438,10 @@ export async function initDb(): Promise<void> {
 
   dbPromise = (async () => {
     try {
-      const mongoUri = process.env.MONGODB_URI || DEFAULT_MONGO_URI;
+      const mongoUri = process.env.MONGODB_URI?.trim();
+      if (!mongoUri) {
+        throw new Error("MONGODB_URI is required. Add it to the server .env file.");
+      }
       try {
         client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 10000 });
       } catch {
@@ -445,7 +451,12 @@ export async function initDb(): Promise<void> {
       }
 
       await client.connect();
-      const database: Db = client.db(process.env.MONGODB_DB || DEFAULT_MONGO_DB);
+      const databaseName = process.env.MONGODB_DB?.trim();
+      if (!databaseName) {
+        throw new Error("MONGODB_DB is required. Add it to the server .env file.");
+      }
+      const database: Db = client.db(databaseName);
+      databaseRef = database;
       data = database.collection("alokdia_data");
       users = database.collection("admin_users");
       sessions = database.collection("admin_sessions");
@@ -457,6 +468,7 @@ export async function initDb(): Promise<void> {
       try { await passwordResets.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch {}
       try { await alumniRegistrations.createIndex({ batch: 1, section: 1 }); } catch {}
       try { await alumniRegistrations.createIndex({ createdAt: -1 }); } catch {}
+      await ensureSmsIndexes(database);
       await ensureSuperAdmin();
     } catch (err) {
       client = null;
@@ -721,8 +733,11 @@ export async function handleRequest(
     }
 
     if (url.pathname === "/api/auth/change-password" && request.method === "POST") {
-      const auth = await requireAdmin(request, response, origin);
-      if (!auth) return;
+      const auth = await getSession(request);
+      if (!auth) {
+        send(response, 401, { error: "Please sign in to continue." }, origin);
+        return;
+      }
       const body = await readSessionBody(request);
       if (typeof body.currentPassword !== "string" || !validPassword(body.password)) {
         send(response, 400, { error: "New password must be at least 8 characters." }, origin);
@@ -959,8 +974,8 @@ export async function handleRequest(
 
         const entries = Object.entries(body.collections);
         if (
-          entries.some(([key, items]) => !collectionKeys.has(key) || !isValidItems(items)) ||
-          entries.length !== collectionKeys.size
+          entries.length === 0 ||
+          entries.some(([key, items]) => !collectionKeys.has(key) || !isValidItems(items))
         ) {
           send(response, 400, { error: "Default collections are invalid or incomplete." }, origin);
           return;
@@ -1087,6 +1102,26 @@ export async function handleRequest(
         send(response, 200, { ok: true }, origin);
         return;
       }
+    }
+
+    if (
+      url.pathname.startsWith("/api/public/") ||
+      url.pathname.startsWith("/api/portal/") ||
+      url.pathname.startsWith("/api/sms/")
+    ) {
+      const auth = await getSession(request);
+      const handled = await handleSmsRequest({
+        db: databaseRef,
+        url,
+        method: request.method ?? "GET",
+        ip: getClientIp(request),
+        auth: auth ? { user: auth.user as unknown as AuthUserRecord, session: auth.session as unknown as { _id: string } } : null,
+        readBody: () => readSessionBody(request),
+        sendJson: (payload, status = 200) => {
+          send(response, status, payload, origin);
+        },
+      });
+      if (handled) return;
     }
 
     send(response, 404, { error: "Not found" }, origin);
