@@ -120,11 +120,15 @@ function sendSessionCookie(
   response: ServerResponse,
   token: string,
   expiresAt: Date,
+  isCrossOrigin = false,
 ): void {
   const maxAge = Math.max(0, Math.floor((expiresAt.getTime() - Date.now()) / 1000));
+  const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+  const sameSite = isProd && isCrossOrigin ? "None" : "Lax";
+  const secureAttr = isProd || sameSite === "None" ? "; Secure" : "";
   response.setHeader(
     "set-cookie",
-    `alokdia_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/api; Max-Age=${maxAge}${process.env.NODE_ENV === "production" ? "; Secure" : ""}`,
+    `alokdia_session=${encodeURIComponent(token)}; HttpOnly; SameSite=${sameSite}; Path=/api; Max-Age=${maxAge}${secureAttr}`,
   );
 }
 
@@ -174,12 +178,16 @@ async function createPasswordHash(password: string) {
 }
 
 async function verifyPassword(password: string, user: any): Promise<boolean> {
-  const hash = (await scrypt(
-    password,
-    Buffer.from(user.passwordSalt, "hex"),
-    64,
-  )) as Buffer;
-  return timingSafeEqual(Buffer.from(hash), Buffer.from(user.passwordHash, "hex"));
+  if (typeof user?.passwordSalt !== "string" || typeof user?.passwordHash !== "string") {
+    return false;
+  }
+  const salt = Buffer.from(user.passwordSalt, "hex");
+  const expected = Buffer.from(user.passwordHash, "hex");
+  if (salt.length === 0 || expected.length === 0) return false;
+  const hash = (await scrypt(password, salt, 64)) as Buffer;
+  const actual = Buffer.from(hash);
+  if (actual.length !== expected.length) return false;
+  return timingSafeEqual(actual, expected);
 }
 
 async function readSessionBody(request: IncomingMessage): Promise<any> {
@@ -399,6 +407,10 @@ function send(
     headers.vary = "Origin";
   }
   response.writeHead(status, headers);
+  if (status === 204) {
+    response.end();
+    return;
+  }
   response.end(JSON.stringify(payload));
 }
 
@@ -432,30 +444,44 @@ function isValidItems(value: unknown): boolean {
   );
 }
 
+function resolveDatabaseName(mongoUri: string): string {
+  const configured = process.env.MONGODB_DB?.trim() || process.env.MONGODB_NAME?.trim();
+  if (configured) return configured;
+  try {
+    const parsed = new URL(mongoUri);
+    const fromUri = parsed.pathname.replace(/^\/+/, "").trim();
+    if (fromUri) return decodeURIComponent(fromUri);
+  } catch {
+    // Fallback if URI isn't URL-parseable
+  }
+  return "alokdia_school";
+}
+
 export async function initDb(): Promise<void> {
   if (client) return;
   if (dbPromise) return dbPromise;
 
   dbPromise = (async () => {
+    let mongoClient: MongoClient | null = null;
     try {
       const mongoUri = process.env.MONGODB_URI?.trim();
       if (!mongoUri) {
         throw new Error("MONGODB_URI is required. Add it to the server .env file.");
       }
       try {
-        client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 10000 });
+        mongoClient = new MongoClient(mongoUri, {
+          serverSelectionTimeoutMS: 10000,
+          maxPoolSize: 10,
+        });
       } catch {
         throw new Error(
           "MONGODB_URI is not a valid MongoDB connection string. Check its scheme and percent-encode special characters in credentials.",
         );
       }
 
-      await client.connect();
-      const databaseName = process.env.MONGODB_DB?.trim();
-      if (!databaseName) {
-        throw new Error("MONGODB_DB is required. Add it to the server .env file.");
-      }
-      const database: Db = client.db(databaseName);
+      await mongoClient.connect();
+      const databaseName = resolveDatabaseName(mongoUri);
+      const database: Db = mongoClient.db(databaseName);
       databaseRef = database;
       data = database.collection("alokdia_data");
       users = database.collection("admin_users");
@@ -463,14 +489,16 @@ export async function initDb(): Promise<void> {
       passwordResets = database.collection("admin_password_resets");
       alumniRegistrations = database.collection("alumni_registrations");
 
-      try { await users.createIndex({ usernameNormalized: 1 }, { unique: true }); } catch {}
-      try { await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch {}
-      try { await passwordResets.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch {}
-      try { await alumniRegistrations.createIndex({ batch: 1, section: 1 }); } catch {}
-      try { await alumniRegistrations.createIndex({ createdAt: -1 }); } catch {}
+      try { await users.createIndex({ usernameNormalized: 1 }, { unique: true }); } catch { /* ignore index conflict */ }
+      try { await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch { /* ignore index conflict */ }
+      try { await passwordResets.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); } catch { /* ignore index conflict */ }
+      try { await alumniRegistrations.createIndex({ batch: 1, section: 1 }); } catch { /* ignore index conflict */ }
+      try { await alumniRegistrations.createIndex({ createdAt: -1 }); } catch { /* ignore index conflict */ }
       await ensureSmsIndexes(database);
       await ensureSuperAdmin();
+      client = mongoClient;
     } catch (err) {
+      await mongoClient?.close().catch(() => {});
       client = null;
       dbPromise = null;
       throw err;
@@ -563,8 +591,8 @@ export async function handleRequest(
         expiresAt,
         createdAt: new Date(),
       });
-      sendSessionCookie(response, token, expiresAt);
-      send(response, 200, { user: publicUser(user) }, origin);
+      sendSessionCookie(response, token, expiresAt, Boolean(origin));
+      send(response, 200, { user: publicUser(user), token }, origin);
       return;
     }
 
@@ -685,9 +713,12 @@ export async function handleRequest(
     }
 
     if (url.pathname === "/api/auth/logout" && request.method === "POST") {
-      const token = getCookies(request).alokdia_session;
+      const authHeader = request.headers.authorization;
+      const bearerToken =
+        typeof authHeader === "string" ? authHeader.replace(/^Bearer\s+/i, "").trim() : "";
+      const token = bearerToken || getCookies(request).alokdia_session;
       if (token) await sessions.deleteOne({ _id: hashToken(token) as any });
-      sendSessionCookie(response, "", new Date());
+      sendSessionCookie(response, "", new Date(), Boolean(origin));
       send(response, 200, { ok: true }, origin);
       return;
     }
@@ -939,7 +970,9 @@ export async function handleRequest(
       if (ObjectId.isValid(targetId)) {
         try {
           orConditions.push({ _id: new ObjectId(targetId) });
-        } catch {}
+        } catch {
+          // Ignore invalid ObjectId conversion
+        }
       }
       await alumniRegistrations.deleteOne({ $or: orConditions });
       send(response, 200, { ok: true, message: "নিবন্ধন তথ্য মুছে ফেলা হয়েছে।" }, origin);
@@ -1136,12 +1169,21 @@ export async function handleRequest(
 
 export default handleRequest;
 
-const server = createServer(handleRequest);
-
-async function start() {
+async function startLocalServer() {
+  const server = createServer(handleRequest);
   server.listen(port, host, () => {
     console.log(`Backend API server is running on http://${host}:${port}`);
   });
+
+  const close = () => {
+    server.close(async () => {
+      await client?.close();
+      process.exit(0);
+    });
+  };
+
+  process.on("SIGINT", close);
+  process.on("SIGTERM", close);
 
   try {
     await initDb();
@@ -1154,18 +1196,8 @@ async function start() {
   }
 }
 
-function close() {
-  server.close(async () => {
-    await client?.close();
-    process.exit(0);
-  });
-}
-
-process.on("SIGINT", close);
-process.on("SIGTERM", close);
-
 if (!process.env.VERCEL) {
-  start().catch((error) => {
+  startLocalServer().catch((error) => {
     console.error("Server startup error:", error);
   });
 }

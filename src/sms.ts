@@ -169,7 +169,9 @@ export async function ensureSmsIndexes(db: Db): Promise<void> {
   const safeIdx = async (col: Collection, spec: Record<string, 1 | -1>, unique = false) => {
     try {
       await col.createIndex(spec, unique ? { unique: true } : undefined);
-    } catch {}
+    } catch {
+      // Ignore index creation conflicts on existing non-unique datasets
+    }
   };
 
   await Promise.all([
@@ -190,6 +192,13 @@ export async function ensureSmsIndexes(db: Db): Promise<void> {
 function mapId<T extends Record<string, unknown>>(doc: T): T & { id: string } {
   const { _id, ...rest } = doc;
   return { id: String(_id ?? ""), ...rest } as T & { id: string };
+}
+
+function stripIds(body: Record<string, unknown>): Record<string, unknown> {
+  const rest = { ...body };
+  delete rest._id;
+  delete rest.id;
+  return rest;
 }
 
 export async function handleSmsRequest(ctx: SmsContext): Promise<boolean> {
@@ -980,7 +989,7 @@ export async function handleSmsRequest(ctx: SmsContext): Promise<boolean> {
     const id = parts[3]!;
     if (method === "PATCH") {
       const body = await readBody();
-      const { _id: _ignore, id: _ignoreId, ...rest } = body;
+      const rest = stripIds(body);
       await db.collection("exams").updateOne({ _id: id as unknown as never }, { $set: { ...rest, updatedAt: new Date() } });
       await logAudit(db, user, "update", "exams", id, "Updated exam details");
       sendJson({ ok: true });
@@ -1464,7 +1473,7 @@ export async function handleSmsRequest(ctx: SmsContext): Promise<boolean> {
       }
       if (parts.length === 3 && method === "POST") {
         const body = await readBody();
-        const { _id: _ignore, id: _ignoreId, ...rest } = body;
+        const rest = stripIds(body);
         if (spec.uniqueField) {
           const val = str(rest[spec.uniqueField], 80);
           if (!val) {
@@ -1486,7 +1495,7 @@ export async function handleSmsRequest(ctx: SmsContext): Promise<boolean> {
         const id = parts[3]!;
         if (method === "PATCH" || method === "PUT") {
           const body = await readBody();
-          const { _id: _ignore, id: _ignoreId, ...rest } = body;
+          const rest = stripIds(body);
           await col.updateOne({ _id: id as unknown as never }, { $set: { ...rest, updatedAt: new Date() } });
           await logAudit(db, user, "update", resource, id, `Updated record in ${resource}`);
           sendJson({ ok: true });
